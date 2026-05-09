@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s -o /dev/null -w \"localhost:3000 -> HTTP %{http_code} \\(%{size_download} bytes\\)\\\\n\" http://localhost:3000)",
+      "Bash(curl -s -o /dev/null -w \"localhost:4000 -> HTTP %{http_code} \\(%{size_download} bytes\\)\\\\n\" http://localhost:4000)",
+      "Bash(curl -s -o /dev/null -w \"localhost:4000/health -> HTTP %{http_code}\\\\n\" http://localhost:4000/health)"
+    ]
+  }
+}

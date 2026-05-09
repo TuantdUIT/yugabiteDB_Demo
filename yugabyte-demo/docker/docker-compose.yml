@@ -1,0 +1,136 @@
+version: "3.8"
+
+# ─────────────────────────────────────────────
+#  YugabyteDB 3-node cluster  +  Backend  +  Frontend
+# ─────────────────────────────────────────────
+
+networks:
+  yb-net:
+    driver: bridge
+
+volumes:
+  yb1_data: {}
+  yb2_data: {}
+  yb3_data: {}
+  yb4_data: {}   # node 4 – thêm khi scale out
+
+services:
+
+  # ── Node 1 (bootstrap) ──────────────────────
+  yb-node1:
+    image: yugabytedb/yugabyte:2.20.1.0-b97
+    container_name: yb-node1
+    networks: [yb-net]
+    ports:
+      - "7001:7000"   # YB-Master UI
+      - "9001:9000"   # YB-TServer UI
+      - "5433:5433"   # YSQL (PostgreSQL-compatible)
+      - "9042:9042"   # YCQL
+      - "15433:15433" # Dashboard UI
+    volumes:
+      - yb1_data:/home/yugabyte/yb_data
+    command: >-
+      bash -c "bin/yugabyted start --base_dir=/home/yugabyte/yb_data --listen=yb-node1 --fault_tolerance=zone --tserver_flags=ysql_max_connections=300,enable_automatic_tablet_splitting=true,memstore_size_mb=16 --master_flags=enable_automatic_tablet_splitting=true,tablet_split_low_phase_size_threshold_bytes=2097152,tablet_split_low_phase_shard_count_per_node=32,tablet_split_high_phase_size_threshold_bytes=10485760,tablet_split_high_phase_shard_count_per_node=128,process_split_tablet_candidates_interval_msec=1000 --ui=true && tail -f /dev/null"
+    healthcheck:
+      test: ["CMD-SHELL", "/home/yugabyte/postgres/bin/pg_isready -h yb-node1 -p 5433 -U yugabyte -d yugabyte"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+
+  # ── Node 2 ──────────────────────────────────
+  yb-node2:
+    image: yugabytedb/yugabyte:2.20.1.0-b97
+    container_name: yb-node2
+    networks: [yb-net]
+    ports:
+      - "7002:7000"
+      - "9002:9000"
+    volumes:
+      - yb2_data:/home/yugabyte/yb_data
+    depends_on:
+      yb-node1:
+        condition: service_healthy
+    command: >-
+      bash -c "bin/yugabyted start --base_dir=/home/yugabyte/yb_data --listen=yb-node2 --join=yb-node1 && tail -f /dev/null"
+    healthcheck:
+      test: ["CMD-SHELL", "/home/yugabyte/postgres/bin/pg_isready -h yb-node2 -p 5433 -U yugabyte -d yugabyte"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  # ── Node 3 ──────────────────────────────────
+  yb-node3:
+    image: yugabytedb/yugabyte:2.20.1.0-b97
+    container_name: yb-node3
+    networks: [yb-net]
+    ports:
+      - "7003:7000"
+      - "9003:9000"
+    volumes:
+      - yb3_data:/home/yugabyte/yb_data
+    depends_on:
+      yb-node2:
+        condition: service_healthy
+    command: >-
+      bash -c "sleep 5 && bin/yugabyted start --base_dir=/home/yugabyte/yb_data --listen=yb-node3 --join=yb-node1 && tail -f /dev/null"
+
+  # ── Node 4 (scale-out — start thủ công) ─────
+  yb-node4:
+    image: yugabytedb/yugabyte:2.20.1.0-b97
+    container_name: yb-node4
+    networks: [yb-net]
+    profiles: ["scale-out"]
+    ports:
+      - "7004:7000"
+      - "9004:9000"
+    volumes:
+      - yb4_data:/home/yugabyte/yb_data
+    depends_on:
+      yb-node1:
+        condition: service_healthy
+    command: >-
+      bash -c "bin/yugabyted start --base_dir=/home/yugabyte/yb_data --listen=yb-node4 --join=yb-node1 && tail -f /dev/null"
+
+  # ── Backend API ─────────────────────────────
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: yb-backend
+    networks: [yb-net]
+    ports:
+      - "4000:4000"
+    # ⚠️ DEMO ONLY: mount Docker socket cho phép backend exec docker compose
+    # (dùng cho nút "Thêm node"). Tuyệt đối không dùng cấu hình này trong production.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./docker-compose.yml:/app/compose.yml:ro
+    environment:
+      DB_HOST: yb-node1
+      DB_PORT: 5433
+      DB_USER: yugabyte
+      DB_PASS: yugabyte
+      DB_NAME: yugabyte
+      COMPOSE_FILE: /app/compose.yml
+      # Phải khớp với tablet_split_low_phase_size_threshold_bytes ở yb-node1
+      SPLIT_THRESHOLD_BYTES: "2097152"
+    depends_on:
+      yb-node1:
+        condition: service_healthy
+
+  # ── Frontend ────────────────────────────────
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: yb-frontend
+    networks: [yb-net]
+    ports:
+      - "3000:3000"
+    environment:
+      VITE_API_URL: http://localhost:4000
+      VITE_PROXY_TARGET: http://backend:4000
+    depends_on:
+      - backend
